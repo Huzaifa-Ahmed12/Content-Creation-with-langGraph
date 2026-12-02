@@ -124,4 +124,22 @@ def reviewer_node(state:State)->dict:
     messages=[("system",REVIEWER_SYSTEM_PROMPT),("human",prompt)]
     response=reviewer_llm.invoke(messages)
     review_text=response.content
-    is_approved="APPROVED" in review_text.upper().split("FEEDBACK")(0)
+    is_approved="APPROVED" in review_text.upper().split("FEEDBACK")[0]  # True or False
+    if "FEEDBACK" in review_text:
+        feedback=review_text.split("FEEDBACK: ",1)[1]
+    else:
+        feedback=review_text
+
+    print(f"FeedBack: {feedback}")
+
+    return{
+        "review_feedback":feedback,
+        "is_approved":is_approved
+    }
+
+# Router Function
+def should_use_tool(state:State):
+    last_message=state['message'][-1]
+    if getattr(last_message,'tool_calls',None):
+        return 'tools'
+    return 'extract_draft'
