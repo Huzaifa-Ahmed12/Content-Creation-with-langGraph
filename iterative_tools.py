@@ -1,6 +1,7 @@
 import os
 from typing import TypedDict, Annotated
 from langgraph.graph.message import add_messages
+from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph,START,END
 from langgraph.prebuilt import ToolNode
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -58,39 +59,6 @@ Revisions:
 - Keep the parts that already work. Change only what the feedback asks for.
 """
 
-def writer_node(state:State)->dict:
-    """Write or rewrites the LinkedIn post. Use Tavily for live searches."""
-    topic=state["topic"]
-    attempt=state.get("attempt",0)+1
-    previous_feedback=state["review_feedback"]
-
-    if attempt==1:
-        user_message=(
-            """Write a LinkedIn post on the topic {topic}. If you need current or live data use web search using tavily tool."""
-        )
-    else:
-        user_message=(
-            """Your previous draft on topic {topic} was rejected.
-            Here's the reviewer feedback {previous_feedback}.
-            Check the feedback and write improved new draft that fixes the issues mentioned.
-            Donot repeat the mistakes."""
-        )
-    messages=[("system",WRITER_SYSTEM_PROMPT),("human",user_message)]
-    response=writer_llm_with_tools.invoke(messages)
-    return{
-        "messages":[("human",user_message),("ai",response.content)],
-        "attempt":attempt
-    }
-
-tool_node=ToolNode(tools)
-
-def extract_draft_node(state:State)->dict:
-    """After the writer finishes the tool calls, pull the final text out as draft."""
-    last_message=state["messages"][-1]
-    draft=last_message.content
-    print(f"\n\n The draft is {draft} \n")
-    return {"draft":draft}
-
 
 REVIEWER_SYSTEM_PROMPT = """You are a strict but fair LinkedIn content reviewer. You review ONE draft post and decide if it is ready to publish.
 
@@ -114,61 +82,87 @@ Output format (follow EXACTLY, with no extra text before or after):
 DECISION: APPROVED or REJECTED
 FEEDBACK: <specific fixes if rejected; one short line of praise if approved>
 """
+def get_text(content):
+    """Gemini may return a list of blocks instead of a string."""
+    if isinstance(content, list):
+        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    return content
 
-def reviewer_node(state:State)->dict:
-    """Review the draft and decides whether to approve or reject with proper feedback."""
-    draft=state["draft"]
-    prompt=(
-        """Review the LinkedIn post Draft given {draft} and give your feedback."""
+def writer_node(state: State) -> dict:
+    topic = state["topic"]
+    history = state["messages"]
+    new_msgs = []
+
+    if not history or history[-1].type != "tool":   # not returning from a search
+        feedback = state.get("review_feedback", "")
+        if feedback:
+            text = (f"Your previous draft on the topic {topic} was rejected.\n"
+                    f"Reviewer feedback: {feedback}\n"
+                    "Write an improved draft that fixes these issues. Don't repeat the mistakes.")
+        else:
+            text = (f"Write a LinkedIn post on the topic {topic}. "
+                    "If you need current or live data, use the Tavily search tool.")
+        new_msgs.append(HumanMessage(content=text))
+
+    response = writer_llm_with_tools.invoke(
+        [SystemMessage(content=WRITER_SYSTEM_PROMPT)] + history + new_msgs
     )
-    messages=[("system",REVIEWER_SYSTEM_PROMPT),("human",prompt)]
-    response=reviewer_llm.invoke(messages)
-    review_text=response.content
-    is_approved="APPROVED" in review_text.upper().split("FEEDBACK")[0]  # True or False
-    if "FEEDBACK" in review_text:
-        feedback=review_text.split("FEEDBACK: ",1)[1]
-    else:
-        feedback=review_text
+    return {"messages": new_msgs + [response]}
 
-    print(f"FeedBack: {feedback}")
+tool_node = ToolNode(tools)
 
-    return{
-        "review_feedback":feedback,
-        "is_approved":is_approved
+def extract_draft_node(state: State) -> dict:
+    draft = get_text(state["messages"][-1].content)
+    print(f"\n\nThe draft is:\n{draft}\n")
+    return {"draft": draft}
+
+def reviewer_node(state: State) -> dict:
+    messages = [
+        ("system", REVIEWER_SYSTEM_PROMPT),
+        ("human", f"Review this LinkedIn post draft and give your decision:\n\n{state['draft']}"),
+    ]
+    review_text = get_text(reviewer_llm.invoke(messages).content).strip()
+
+    upper = review_text.upper()
+    is_approved = "DECISION: APPROVED" in upper.split("FEEDBACK")[0]
+    feedback = (review_text[upper.index("FEEDBACK:") + len("FEEDBACK:"):].strip()
+                if "FEEDBACK:" in upper else review_text)
+
+    print(f"Feedback: {feedback}")
+    return {
+        "review_feedback": feedback,
+        "is_approved": is_approved,
+        "attempt": state.get("attempt", 0) + 1,
     }
 
-# Router Function 
-def should_use_tool(state:State):
-    last_message=state['messages'][-1]
-    if getattr(last_message,'tool_calls',None):
-        return 'tools'
-    return 'extract_draft'
+def should_use_tool(state: State):
+    if getattr(state["messages"][-1], "tool_calls", None):
+        return "tools"
+    return "extract_draft"
 
-def should_stop_looping(state:State):
-    if state['is_approved']:
+def should_stop_looping(state: State):
+    if state["is_approved"]:
         print("Post has been approved")
-        END
-    if state['attempt']>=5:
+        return END
+    if state["attempt"] >= 5:
         print("Maximum attempts reached")
-        END
-    return 'writer'
+        return END
+    return "writer"
 
-graph=StateGraph(State)
-graph.add_node("writer",writer_node)
-graph.add_node("tools",tool_node)
-graph.add_node("extract_draft",extract_draft_node)
-graph.add_node("reviewer",reviewer_node)
+graph = StateGraph(State)
+graph.add_node("writer", writer_node)
+graph.add_node("tools", tool_node)
+graph.add_node("extract_draft", extract_draft_node)
+graph.add_node("reviewer", reviewer_node)
 
-graph.add_edge(START,"writer")
-graph.add_conditional_edges(
-    "writer",should_use_tool
-)
-graph.add_edge("tools","reviewer")
-graph.add_edge("extract_draft","reviewer")
-graph.add_conditional_edges(
-    "reviewer",should_stop_looping
-)
-app=graph.compile()
+graph.add_edge(START, "writer")
+graph.add_conditional_edges("writer", should_use_tool,
+                            {"tools": "tools", "extract_draft": "extract_draft"})
+graph.add_edge("tools", "writer")
+graph.add_edge("extract_draft", "reviewer")
+graph.add_conditional_edges("reviewer", should_stop_looping,
+                            {"writer": "writer", END: END})
+app = graph.compile()
 print("*****************")
 print("Welcome to LinkedIn Post Generator: \n")
 topic=input("What topic you want: \n")
@@ -186,7 +180,7 @@ else:
         "attempt":0,
     }
 
-    final_state=app.invoke(initial_state,config={"recursion_limit:25"})
+    final_state=app.invoke(initial_state,config={"recursion_limit":50})
     print("\n ****************")
     print("Final Post: \n")
     print(final_state["draft"])
