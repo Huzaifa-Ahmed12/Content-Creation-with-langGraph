@@ -137,9 +137,58 @@ def reviewer_node(state:State)->dict:
         "is_approved":is_approved
     }
 
-# Router Function
+# Router Function 
 def should_use_tool(state:State):
-    last_message=state['message'][-1]
+    last_message=state['messages'][-1]
     if getattr(last_message,'tool_calls',None):
         return 'tools'
     return 'extract_draft'
+
+def should_stop_looping(state:State):
+    if state['is_approved']:
+        print("Post has been approved")
+        END
+    if state['attempt']>=5:
+        print("Maximum attempts reached")
+        END
+    return 'writer'
+
+graph=StateGraph(State)
+graph.add_node("writer",writer_node)
+graph.add_node("tools",tool_node)
+graph.add_node("extract_draft",extract_draft_node)
+graph.add_node("reviewer",reviewer_node)
+
+graph.add_edge(START,"writer")
+graph.add_conditional_edges(
+    "writer",should_use_tool
+)
+graph.add_edge("tools","reviewer")
+graph.add_edge("extract_draft","reviewer")
+graph.add_conditional_edges(
+    "reviewer",should_stop_looping
+)
+app=graph.compile()
+print("*****************")
+print("Welcome to LinkedIn Post Generator: \n")
+topic=input("What topic you want: \n")
+if not topic:
+    print("No topic")
+else:
+    print("Start Generating.....")
+
+    initial_state={
+        "topic":topic,
+        "messages":[],
+        "draft":"",
+        "review_feedback":"",
+        "is_approved":False,
+        "attempt":0,
+    }
+
+    final_state=app.invoke(initial_state,config={"recursion_limit:25"})
+    print("\n ****************")
+    print("Final Post: \n")
+    print(final_state["draft"])
+    print(f"Total Attempts: {final_state['attempt']}")
+    print(f"Approved: {final_state['is_approved']}")
